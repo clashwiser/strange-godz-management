@@ -179,6 +179,9 @@ test('confirmaSegunda: la 2a lectura vale si esta llena Y es la base de abajo', 
 test('estaLleno: los numeros, la barra entera o el boton Donate apagado', () => {
   assert.equal(estaLleno({ tropas: 55, capacidad: 55 }), true);
   assert.equal(estaLleno({ tropas: 30, capacidad: 55 }), false);
+  // Con el TH19 el castillo subio a 60: lleno es lo que diga SU barra, no un numero fijo.
+  assert.equal(estaLleno({ tropas: 60, capacidad: 60 }), true);
+  assert.equal(estaLleno({ tropas: 55, capacidad: 60 }), false);
   assert.equal(estaLleno({ tropas: null, capacidad: null, barraLlena: true }), true);
   assert.equal(estaLleno({ tropas: null, capacidad: null, barraLlena: false }), false);
   assert.equal(estaLleno({ tropas: null, capacidad: null, botonDonar: 'apagado', tropasDonadas: 4 }), true);

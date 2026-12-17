@@ -24,7 +24,7 @@ import { pideLasReglas, mensajeReglas } from '../../../lib/reglas';
 import { avisaCastillo, anotarCastillo, tablaPuntos, temporadaDe, confirmaCastillo, rechazaCastillo, decidirCastillo, recordarMensaje, PUNTOS_CASTILLO } from '../../../lib/castillos';
 import { fotoDe } from '../../../lib/castillo-foto';
 import { decidirReto, recordarMensajeReto, PUNTOS_FC, FC_MINIMO, FC_ESTRELLAS } from '../../../lib/retos';
-import { anotarGuerraLlena, PUNTOS_GUERRA_LLENA } from '../../../lib/guerra-llena';
+import { anotarGuerraLlena, anotarEnGuerra, leerBotonGuerra, DATO_GUERRA_LLENA, PUNTOS_GUERRA_LLENA } from '../../../lib/guerra-llena';
 import { JUEGOS_BASE, JUEGOS_MAX, PUNTOS_JUEGOS_BASE, PUNTOS_JUEGOS_MAX } from '../../../lib/juegos';
 import { planDelMes } from '../../../lib/plan-premios';
 import { atenderFoto, botNombrado } from '../../../lib/fotos';
@@ -263,6 +263,8 @@ async function atenderCallback(cq) {
           .then((r) => r.json())
           .catch(() => ({ ok: false }));
       await atenderBotonSoy(admin, cq, { tg, esc });
+  } else if (String(cq.data ?? '').startsWith(DATO_GUERRA_LLENA + ':')) {
+    await atenderBotonGuerraLlena(cq);
   } else if (String(cq.data ?? '').startsWith('base:')) {
     await atenderBotonBase(cq);
   } else if (String(cq.data ?? '').startsWith('nm:')) {
@@ -574,8 +576,16 @@ export function entender(texto) {
     .toLowerCase()
     .replace(/@\w+/g, ' ');
 
-  // La base va primero: es lo que mas se pide, y "guerra" aparece tambien
+  // La base va casi primero: es lo que mas se pide, y "guerra" aparece tambien
   // en las frases de las otras intenciones.
+  // "Llené TODOS los castillos", "toda la guerra", "guerra llena": la guerra
+  // entera, no un castillo (Yoan el 1 dic 2026 se llevó un castillo de +10).
+  // Antes que la base (no gastarle la base del dia) y que /guerra ("...en guerra").
+  // Solo si lo dice quien lleno (primera persona, sin "?"): "¿quien lleno todos
+  // los castillos?" no le anota a nadie una guerra llena.
+  if (!q.includes('?') && (/\b(llene|done|complete|termine|puse|cargue)\b[^.!]*\b(tod[oa]s? (los|mis) castillos|toda la guerra)\b/.test(q) || /\bguerra (llena|completa)\b/.test(q))) {
+    return { comando: 'guerrallena', arg: q };
+  }
   if (/\b(base|bases|dise|layout|aldeas?)\b/.test(q)) return { comando: 'base', arg: q };
   if (/(falta|sin atacar|no\s+(ha\s+|han\s+)?atac|quien debe|pendiente)/.test(q))
     return { comando: 'faltan', arg: '' };
@@ -614,7 +624,9 @@ export function entender(texto) {
 
   // "Ya doné mi castillo": puntos de disciplina. Y "las normas": el
   // resumen con el enlace. Los dos antes que la IA y que las frases.
-  if (avisaCastillo(q)) return { comando: 'castillo', arg: texto };
+  // Con "?" es una pregunta, no un aviso: "¿quien lleno el castillo?" no le
+  // anota a nadie un castillo de +10.
+  if (!q.includes('?') && avisaCastillo(q)) return { comando: 'castillo', arg: texto };
   if (pideLasReglas(q)) return { comando: 'reglas', arg: '' };
 
   // Una pregunta de conocimiento del juego -que ejercito, que trae la
@@ -770,8 +782,10 @@ async function ejecutar(comando, arg, quien = { id: 0, nombre: null }, chatId = 
     case 'guerracompleta': {
       // En privado ningun lider puede ponerle el 👍: se pide en el grupo.
       if (msg && esPrivado(msg)) return `🏰 La guerra llena se pide en el grupo, para que un líder la confirme con 👍. Manda <code>/guerrallena</code> allí.`;
-      const r = await anotarGuerraLlena(admin, { tgId: quien.id, nombre: esc(quien.nombre ?? 'socio') });
-      const idMensaje = await responder(chatId, r.texto);
+      // Con varias guerras abiertas (dos clanes en liga a la vez) pregunta
+      // cual con botones; "/guerrallena strange" la elige por el nombre.
+      const r = await anotarGuerraLlena(admin, { tgId: quien.id, nombre: esc(quien.nombre ?? 'socio'), arg });
+      const idMensaje = await responder(chatId, r.botones ? { texto: r.texto, botones: r.botones } : r.texto);
       if (r.id && idMensaje) await recordarMensajeReto(admin, r.id, idMensaje);
       return null;
     }
@@ -864,6 +878,11 @@ async function ejecutar(comando, arg, quien = { id: 0, nombre: null }, chatId = 
     case 'faltan':
       return await cmdFaltan();
     case 'guerra':
+      // "/guerra llena" con espacio (Yoan, 1 dic 2026): es la guerra llena,
+      // no el estado de la guerra.
+      if (/^(llena|completa)\b/i.test(String(arg ?? '').trim())) {
+        return await ejecutar('guerrallena', String(arg).trim().replace(/^(llena|completa)\s*/i, ''), quien, chatId, msg);
+      }
       return await cmdGuerra(quien);
     case 'estrellas':
       return await cmdEstrellas();
@@ -1430,6 +1449,42 @@ async function darBase({ quien, chatId, cuenta, th, tipo }) {
 }
 
 /** Un boton "base:<tag>:<tipo>:<uid>" tocado: la base para esa cuenta. */
+/**
+ * El boton de "¿cual guerra llenaste?" (guerra-llena.js). Solo lo toca
+ * quien pidio. Cada toque deja su propio aviso, al que un lider le pone 👍,
+ * y quita ese boton de la pregunta; si no quedan, la pregunta se cierra.
+ */
+async function atenderBotonGuerraLlena(cq) {
+  const b = leerBotonGuerra(cq.data);
+  const chatId = cq.message?.chat?.id;
+  const tg = (metodo, cuerpo) =>
+    fetch(`https://api.telegram.org/bot${TOKEN}/${metodo}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cuerpo), signal: AbortSignal.timeout(8000) })
+      .then((r) => r.json())
+      .catch(() => ({ ok: false }));
+  if (!b || !chatId) return;
+  if (b.uid !== cq.from?.id) {
+    await tg('answerCallbackQuery', { callback_query_id: cq.id, text: 'Esa pregunta es de otra persona. Si llenaste una guerra, manda /guerrallena.', show_alert: true });
+    return;
+  }
+  const quitarBotones = (texto) =>
+    tg('editMessageText', { chat_id: chatId, message_id: cq.message?.message_id, text: texto, parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
+  if (b.cerrar) {
+    await tg('answerCallbackQuery', { callback_query_id: cq.id });
+    await quitarBotones('🏰 Listo. Cuando llenes una guerra, manda /guerrallena.');
+    return;
+  }
+  await tg('answerCallbackQuery', { callback_query_id: cq.id, text: 'Anotando…' });
+  const nombre = esc(cq.from.first_name || cq.from.username || 'socio');
+  const r = await anotarEnGuerra(admin, { tgId: b.uid, nombre, clanTag: b.clanTag, rivalTag: b.rivalTag });
+  const idMensaje = await responder(chatId, r.texto);
+  if (r.id && idMensaje) await recordarMensajeReto(admin, r.id, idMensaje);
+  // La pregunta se queda con los botones que faltan; sin ellos, se cierra.
+  const filas = (cq.message?.reply_markup?.inline_keyboard ?? []).filter((fila) => !fila.some((x) => x.callback_data === cq.data));
+  const quedan = filas.some((fila) => fila.some((x) => leerBotonGuerra(x.callback_data) && !leerBotonGuerra(x.callback_data).cerrar));
+  if (!quedan) await quitarBotones(`🏰 Listo, ${nombre}: tus guerras llenas están anotadas. Falta el 👍 de un líder en cada una.`);
+  else await tg('editMessageReplyMarkup', { chat_id: chatId, message_id: cq.message?.message_id, reply_markup: { inline_keyboard: filas } });
+}
+
 async function atenderBotonBase(cq) {
   const [, tag, tipoCrudo, uidCrudo] = String(cq.data ?? '').split(':');
   const uid = Number(uidCrudo);
